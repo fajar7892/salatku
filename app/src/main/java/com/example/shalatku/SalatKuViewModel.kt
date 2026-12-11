@@ -1,17 +1,29 @@
 package com.example.shalatku
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.shalatku.data.PrayerRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.IOException
 
-class SalatKuViewModel : ViewModel() {
+class SalatKuViewModel(
+    private val repository: PrayerRepository = PrayerRepository()
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SalatKuUiState())
     val uiState: StateFlow<SalatKuUiState> = _uiState.asStateFlow()
 
-    // M13 CP3: the one public entry point. The six functions below are private.
+    // Reference to the running load, so a new load or Cancel can stop it.
+    private var loadJob: Job? = null
+
+    // M13 CP3: the one public entry point. The functions below are private.
     fun onEvent(event: SalatKuEvent) {
         when (event) {
             is SalatKuEvent.PrayerToggled -> togglePrayer(event.name)
@@ -20,6 +32,9 @@ class SalatKuViewModel : ViewModel() {
             SalatKuEvent.TasbihIncremented -> incrementTasbih()
             SalatKuEvent.TasbihReset -> resetTasbih()
             is SalatKuEvent.RoundSizeSelected -> setRoundSize(event.size)
+            SalatKuEvent.PrayersLoadRequested -> loadPrayers()
+            SalatKuEvent.PrayersLoadRequestedWithFailure -> loadPrayers(shouldFail = true)
+            SalatKuEvent.PrayersLoadCancelled -> cancelLoading()
         }
     }
 
@@ -60,5 +75,36 @@ class SalatKuViewModel : ViewModel() {
     private fun setRoundSize(size: Int) {
         // HW12 rule: a new target resets the current count but keeps the completed rounds.
         _uiState.update { it.copy(roundSize = size, tasbihCount = 0) }
+    }
+
+    // Cancel the previous load first, so rapid taps cannot start overlapping coroutines.
+    private fun loadPrayers(shouldFail: Boolean = false) {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            try {
+                // coroutineScope: both children finish together, or the block fails together.
+                coroutineScope {
+                    val prayersDeferred = async {
+                        if (shouldFail) repository.getPrayersWithFailure() else repository.getPrayers()
+                    }
+                    val reminderDeferred = async { repository.getReminder() }
+                    val prayers = prayersDeferred.await()
+                    val reminder = reminderDeferred.await()
+                    _uiState.update {
+                        it.copy(prayers = prayers, reminder = reminder, isLoading = false)
+                    }
+                }
+            } catch (e: IOException) {
+                // Only the expected error: CancellationException must keep propagating.
+                // Old prayers and reminder are kept, only the error message is set.
+                _uiState.update { it.copy(isLoading = false, errorMessage = e.message) }
+            }
+        }
+    }
+
+    private fun cancelLoading() {
+        loadJob?.cancel()
+        _uiState.update { it.copy(isLoading = false) }
     }
 }
